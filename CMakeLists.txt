@@ -42,6 +42,6 @@ add_dependencies(vknator Shaders)
 set_property(TARGET vknator PROPERTY CXX_STANDARD 20)
 
 add_subdirectory(vendor)
-target_include_directories(vknator PUBLIC inc)
+target_include_directories(vknator PUBLIC src)
 target_link_libraries(vknator PRIVATE ${VULKAN_LIBRARIES} SDL2::SDL2 spdlog vma glm vkbootstrap imgui fastgltf::fastgltf stb_image)
 

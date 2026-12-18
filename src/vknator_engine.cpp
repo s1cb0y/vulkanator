@@ -15,6 +15,8 @@
 #include "imgui_impl_vulkan.h"
 
 #include "glm/gtx/transform.hpp"
+#include <algorithm>
+#include <numeric>
 
 #ifdef NDEBUG
     const bool enableValidationLayers = false;
@@ -91,7 +93,7 @@ void VknatorEngine::Run(){
 
 			ComputeEffect& selected = m_BackgroundEffects[m_CurrentBackgroundEffect];
 
-			ImGui::Text("Selected effect: ", selected.name);
+			ImGui::Text("Selected effect: %s ", selected.name);
 
 			ImGui::SliderInt("Effect Index", &m_CurrentBackgroundEffect,0, m_BackgroundEffects.size() - 1);
 
@@ -177,7 +179,7 @@ void VknatorEngine::Draw(){
     VkCommandBufferSubmitInfo cmdinfo = vknatorinit::command_buffer_submit_info(cmd);
 
     VkSemaphoreSubmitInfo waitInfo = vknatorinit::semaphore_submit_info(VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT_KHR,GetCurrentFrame().swapchainSemaphore);
-    VkSemaphoreSubmitInfo signalInfo = vknatorinit::semaphore_submit_info(VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT, GetCurrentFrame().renderSemaphore);
+    VkSemaphoreSubmitInfo signalInfo = vknatorinit::semaphore_submit_info(VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT, m_RenderSemaphores[swapChainImageIndex]);
 
     VkSubmitInfo2 submit = vknatorinit::submit_info(&cmdinfo,&signalInfo,&waitInfo);
 
@@ -194,7 +196,7 @@ void VknatorEngine::Draw(){
     presentInfo.pSwapchains = &m_SwapChain;
     presentInfo.swapchainCount = 1;
 
-    presentInfo.pWaitSemaphores = &GetCurrentFrame().renderSemaphore;
+    presentInfo.pWaitSemaphores = &m_RenderSemaphores[swapChainImageIndex];
     presentInfo.waitSemaphoreCount = 1;
 
     presentInfo.pImageIndices = &swapChainImageIndex;
@@ -222,7 +224,7 @@ void VknatorEngine::DrawBackground(VkCommandBuffer cmd)
 
 void VknatorEngine::DrawGeometry(VkCommandBuffer cmd){
     //begin a render pass  connected to our draw image
-	VkRenderingAttachmentInfo colorAttachment = vknatorinit::attachment_info(m_DrawImage.imageView, nullptr, VK_IMAGE_LAYOUT_GENERAL);
+	VkRenderingAttachmentInfo colorAttachment = vknatorinit::attachment_info(m_DrawImage.imageView, nullptr, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
     VkRenderingAttachmentInfo depthAttachment = vknatorinit::depth_attachment_info(m_DepthImage.imageView, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL);
 
 	VkRenderingInfo renderInfo = vknatorinit::rendering_info(m_DrawExtent, &colorAttachment, &depthAttachment);
@@ -262,28 +264,59 @@ void VknatorEngine::DrawGeometry(VkCommandBuffer cmd){
     writer.write_buffer(0, gpuSceneBuffer.buffer, sizeof(GPUSceneData), 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
     writer.update_set(m_VkDevice, globalDescriptor);
 
-    for (const RenderObject& draw : m_MainDrawContext.OpaqueSurfaces){
+    // sort opaque draws by material and mesh so consecutive draws can share bound state
+    std::vector<uint32_t> opaqueDraws(m_MainDrawContext.OpaqueSurfaces.size());
+    std::iota(opaqueDraws.begin(), opaqueDraws.end(), 0);
+    std::sort(opaqueDraws.begin(), opaqueDraws.end(), [&](uint32_t iA, uint32_t iB){
+        const RenderObject& A = m_MainDrawContext.OpaqueSurfaces[iA];
+        const RenderObject& B = m_MainDrawContext.OpaqueSurfaces[iB];
+        if (A.material != B.material){
+            return A.material < B.material;
+        }
+        return A.indexBuffer < B.indexBuffer;
+    });
 
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, draw.material->pipeline->pipeline);
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, draw.material->pipeline->layout, 0, 1, &globalDescriptor, 0, nullptr);
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, draw.material->pipeline->layout, 1, 1, &draw.material->materialSet, 0, nullptr);
+    // only rebind state that actually changed since the previous draw
+    MaterialPipeline* lastPipeline = nullptr;
+    MaterialInstance* lastMaterial = nullptr;
+    VkBuffer lastIndexBuffer = VK_NULL_HANDLE;
 
-        vkCmdBindIndexBuffer(cmd, draw.indexBuffer, 0, VK_INDEX_TYPE_UINT32);
+    auto drawObject = [&](const RenderObject& draw){
+        if (draw.material != lastMaterial){
+            lastMaterial = draw.material;
+            if (draw.material->pipeline != lastPipeline){
+                lastPipeline = draw.material->pipeline;
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, lastPipeline->pipeline);
+                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, lastPipeline->layout, 0, 1, &globalDescriptor, 0, nullptr);
+            }
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, lastPipeline->layout, 1, 1, &draw.material->materialSet, 0, nullptr);
+        }
+        if (draw.indexBuffer != lastIndexBuffer){
+            lastIndexBuffer = draw.indexBuffer;
+            vkCmdBindIndexBuffer(cmd, draw.indexBuffer, 0, VK_INDEX_TYPE_UINT32);
+        }
 
         GPUDrawPushConstants pushConstants;
         pushConstants.vertexBuffer = draw.vertexBufferAddress;
         pushConstants.worldMatrix = draw.transform;
-
-        vkCmdPushConstants(cmd, draw.material->pipeline->layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(GPUDrawPushConstants), &pushConstants);
+        vkCmdPushConstants(cmd, lastPipeline->layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(GPUDrawPushConstants), &pushConstants);
 
         vkCmdDrawIndexed(cmd, draw.indexCount, 1, draw.firstIndex, 0, 0);
+    };
+
+    for (uint32_t i : opaqueDraws){
+        drawObject(m_MainDrawContext.OpaqueSurfaces[i]);
+    }
+    // transparent pass after opaque: depth test on, depth write off, additive blending (order independent)
+    for (const RenderObject& draw : m_MainDrawContext.TransparentSurfaces){
+        drawObject(draw);
     }
 
     vkCmdEndRendering(cmd);
 }
 
 void VknatorEngine::DrawImgui(VkCommandBuffer cmd, VkImageView targetImageView){
-    VkRenderingAttachmentInfo colorAttachment = vknatorinit::attachment_info(targetImageView, nullptr, VK_IMAGE_LAYOUT_GENERAL);
+    VkRenderingAttachmentInfo colorAttachment = vknatorinit::attachment_info(targetImageView, nullptr, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
 	VkRenderingInfo renderInfo = vknatorinit::rendering_info(m_SwapChainExtent, &colorAttachment, nullptr);
 
 	vkCmdBeginRendering(cmd, &renderInfo);
@@ -309,7 +342,6 @@ void VknatorEngine::Deinit(){
         vkDestroyCommandPool(m_VkDevice, m_Frames[i].commandPool, nullptr);
         //destroy sync objects
         vkDestroyFence(m_VkDevice, m_Frames[i].renderFence, nullptr);
-        vkDestroySemaphore(m_VkDevice, m_Frames[i].renderSemaphore, nullptr);
         vkDestroySemaphore(m_VkDevice ,m_Frames[i].swapchainSemaphore, nullptr);
         m_Frames[i].deletionQueue.Flush();
     }
@@ -408,6 +440,14 @@ void VknatorEngine::CreateSwapchain(uint32_t width, uint32_t height)
     m_SwapChain = vkbSwapchain.swapchain;
     m_SwapChainImages = vkbSwapchain.get_images().value();
     m_SwapChainImageViews = vkbSwapchain.get_image_views().value();
+
+    // one "render finished" semaphore per swapchain image: presentation keeps using it
+    // until that image is acquired again, so it cannot be tied to the frame in flight
+    VkSemaphoreCreateInfo semaphoreCreateInfo = vknatorinit::semaphore_create_info();
+    m_RenderSemaphores.resize(m_SwapChainImages.size());
+    for (VkSemaphore& semaphore : m_RenderSemaphores) {
+        VK_CHECK(vkCreateSemaphore(m_VkDevice, &semaphoreCreateInfo, nullptr, &semaphore));
+    }
 }
 
 void VknatorEngine::InitSwapchain()
@@ -481,6 +521,10 @@ void VknatorEngine::DestroySwapchain(){
     for (int i = 0; i < m_SwapChainImageViews.size(); i++) {
         vkDestroyImageView(m_VkDevice, m_SwapChainImageViews[i], nullptr);
     }
+    for (VkSemaphore semaphore : m_RenderSemaphores) {
+        vkDestroySemaphore(m_VkDevice, semaphore, nullptr);
+    }
+    m_RenderSemaphores.clear();
 }
 
 void VknatorEngine::ResizeSwapchain(){
@@ -523,7 +567,6 @@ void VknatorEngine::InitSyncStructures(){
     for (int i = 0; i < FRAME_OVERLAP; i++) {
         VK_CHECK(vkCreateFence(m_VkDevice, &fenceCreateInfo, nullptr, &m_Frames[i].renderFence));
         VK_CHECK(vkCreateSemaphore(m_VkDevice, &semaphoreCreateInfo, nullptr, &m_Frames[i].swapchainSemaphore));
-        VK_CHECK(vkCreateSemaphore(m_VkDevice, &semaphoreCreateInfo, nullptr, &m_Frames[i].renderSemaphore));
     }
  //> imm_sync
     VK_CHECK(vkCreateFence(m_VkDevice, &fenceCreateInfo, nullptr, &m_ImmFence));
@@ -536,7 +579,8 @@ void VknatorEngine::InitDescriptors(){
 	std::vector<DescriptorAllocatorGrowable::PoolSizeRatio> sizes =
 	{
 		{ VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1 },
-        { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1 }
+        { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1 },
+        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2 }
 	};
 
     m_GlobalDescriptorAllocator.init(m_VkDevice, 10, sizes);
@@ -594,12 +638,12 @@ void VknatorEngine::InitDescriptors(){
 void VknatorEngine::InitPipelines(){
     // COMPUTE PIPELINE
     InitBackgroundPipelines();
-    // GRAPHICS PIPELINE
-    LOG_DEBUG("Init mesh pipeline");
-    InitMeshPipeline();
     // MATERIAL PIPELINES
     LOG_DEBUG("Init material pipelines");
     m_MetalRoughMaterial.BuildPipelines(this);
+    m_MainDeletionQueue.PushFunction([&](){
+        m_MetalRoughMaterial.ClearResources(m_VkDevice);
+    });
 }
 
 void VknatorEngine::InitBackgroundPipelines(){
@@ -682,66 +726,6 @@ void VknatorEngine::InitBackgroundPipelines(){
     });
 }
 
-void VknatorEngine::InitMeshPipeline(){
-
-	VkShaderModule triangleFragShader;
-	if (!vknatorutils::LoadShaderModule("../shaders/text_image.frag.spv", m_VkDevice, &triangleFragShader))
-	{
-		LOG_ERROR("Error when building the triangle fragment shader");
-	}
-    VkShaderModule triangleVertexShader;
-	if (!vknatorutils::LoadShaderModule("../shaders/colored_triangle_mesh.vert.spv", m_VkDevice, &triangleVertexShader))
-	{
-		LOG_ERROR("Error when building the triangle mesh vertex shader");
-	}
-
-    //build the pipeline layout that controls the inputs/outputs of the shader
-	//we are not using descriptor sets or other systems yet, so no need to use anything other than empty default
-    VkPushConstantRange bufferRange{};
-    bufferRange.offset = 0;
-    bufferRange.size = sizeof(GPUDrawPushConstants);
-    bufferRange.stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
-
-    VkPipelineLayoutCreateInfo pipelineLayoutInfo = vknatorinit::pipeline_layout_create_info();
-    pipelineLayoutInfo.pPushConstantRanges = &bufferRange;
-    pipelineLayoutInfo.pushConstantRangeCount = 1;
-    pipelineLayoutInfo.pSetLayouts = &m_SingleImageDescriptorLayout;
-    pipelineLayoutInfo.setLayoutCount = 1;
-
-    VK_CHECK(vkCreatePipelineLayout(m_VkDevice, &pipelineLayoutInfo, nullptr, &m_MeshPipelineLayout));
-
-    PipelineBuilder pipelineBuilder;
-    pipelineBuilder.m_PipelineLayout = m_MeshPipelineLayout;
-    //connecting the vertex and pixel shaders to the pipeline
-	pipelineBuilder.SetShaders(triangleVertexShader, triangleFragShader);
-	//it will draw triangles
-	pipelineBuilder.SetInputTopology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
-	//filled triangles
-	pipelineBuilder.SetPolygonMode(VK_POLYGON_MODE_FILL);
-	//no backface culling
-	pipelineBuilder.SetCullMode(VK_CULL_MODE_NONE, VK_FRONT_FACE_CLOCKWISE);
-	//no multisampling
-	pipelineBuilder.SetMultisamplingNone();
-	//no blending
-	pipelineBuilder.DisableBlending();
-	// depth testing
-    pipelineBuilder.EnableDepthtest(true, VK_COMPARE_OP_LESS_OR_EQUAL);
-	//connect the image format we will draw into, from draw image
-	pipelineBuilder.SetColorAttachmentFormat(m_DrawImage.imageFormat);
-	pipelineBuilder.SetDepthFormat(m_DepthImage.imageFormat);
-    //finally build the pipeline
-	m_MeshPipeline = pipelineBuilder.BuildPipeline(m_VkDevice);
-
-	//clean structures
-	vkDestroyShaderModule(m_VkDevice, triangleFragShader, nullptr);
-	vkDestroyShaderModule(m_VkDevice, triangleVertexShader, nullptr);
-
-	m_MainDeletionQueue.PushFunction([&]() {
-		vkDestroyPipelineLayout(m_VkDevice, m_MeshPipelineLayout, nullptr);
-		vkDestroyPipeline(m_VkDevice, m_MeshPipeline, nullptr);
-	});
-
-}
 void VknatorEngine::InitImGui(){
     /// 1: create descriptor pool for IMGUI
 	//  the size of the pool is very oversize, but it's copied from imgui demo
@@ -914,11 +898,11 @@ void VknatorEngine::ImmediateSubmit(std::function<void(VkCommandBuffer &cmd)>&&f
 
 void VknatorEngine::UpdateScene(){
     m_MainDrawContext.OpaqueSurfaces.clear();
+    m_MainDrawContext.TransparentSurfaces.clear();
 
-    for (auto& m : m_LoadedNodes) {
-		m.second->Draw(glm::mat4{1.f}, m_MainDrawContext);
-	}
-    //m_LoadedNodes["Suzanne"]->Draw(glm::rotate(glm::radians(180.f), glm::vec3{0,1,0}) * glm::translate(glm::vec3{1, 1, 1}), m_MainDrawContext);
+    // all meshes in basicmesh.glb sit at the origin (Cube and Sphere would enclose Suzanne),
+    // so only draw Suzanne there and place the cubes separately below
+    m_LoadedNodes["Suzanne"]->Draw(glm::mat4{1.f}, m_MainDrawContext);
 
 	for (int x = -3; x < 3; x++) {
 
@@ -928,7 +912,7 @@ void VknatorEngine::UpdateScene(){
 		m_LoadedNodes["Cube"]->Draw(translation * scale, m_MainDrawContext);
 	}
 
-	m_SceneData.view = glm::translate(glm::vec3{ 0,0,-5 });
+	m_SceneData.view = glm::translate(glm::vec3{ 0,0,z_axis });
 	// camera projection
 	m_SceneData.proj = glm::perspective(glm::radians(70.f), (float)m_WindowExtent.width / (float)m_WindowExtent.height, 10000.f, 0.1f);
 
@@ -1135,7 +1119,7 @@ void GLTFMetallic_Roughness::BuildPipelines(VknatorEngine* engine){
 	//no blending
 	pipelineBuilder.DisableBlending();
 	// depth testing
-    pipelineBuilder.EnableDepthtest(true, VK_COMPARE_OP_LESS_OR_EQUAL);
+    pipelineBuilder.EnableDepthtest(true, VK_COMPARE_OP_GREATER_OR_EQUAL);
 
     //render format
 	pipelineBuilder.SetColorAttachmentFormat(engine->m_DrawImage.imageFormat);
@@ -1148,7 +1132,7 @@ void GLTFMetallic_Roughness::BuildPipelines(VknatorEngine* engine){
     // create the transparent variant
 	pipelineBuilder.EnableBlendingAdditive();
 
-	pipelineBuilder.EnableDepthtest(false, VK_COMPARE_OP_LESS_OR_EQUAL);
+	pipelineBuilder.EnableDepthtest(false, VK_COMPARE_OP_GREATER_OR_EQUAL);
 
 	transparentPipeline.pipeline = pipelineBuilder.BuildPipeline(engine->m_VkDevice);
 
@@ -1156,6 +1140,14 @@ void GLTFMetallic_Roughness::BuildPipelines(VknatorEngine* engine){
 	vkDestroyShaderModule(engine->m_VkDevice, meshFragShader, nullptr);
 	vkDestroyShaderModule(engine->m_VkDevice, meshVertexShader, nullptr);
 }
+void GLTFMetallic_Roughness::ClearResources(VkDevice device){
+    vkDestroyDescriptorSetLayout(device, materialLayout, nullptr);
+    // opaque and transparent pipelines share one layout
+    vkDestroyPipelineLayout(device, opaquePipeline.layout, nullptr);
+    vkDestroyPipeline(device, opaquePipeline.pipeline, nullptr);
+    vkDestroyPipeline(device, transparentPipeline.pipeline, nullptr);
+}
+
 MaterialInstance GLTFMetallic_Roughness::WriteMaterial(VkDevice device, MaterialPass pass, const MaterialResources& resources, DescriptorAllocatorGrowable& descriptorAllocator){
     MaterialInstance matData;
     matData.passType = pass;
@@ -1190,7 +1182,11 @@ void MeshNode::Draw(const glm::mat4& topMatrix, DrawContext& ctx){
         def.transform = nodeMatrix;
         def.vertexBufferAddress = mesh->meshBuffers.vertexBufferAddress;
 
-        ctx.OpaqueSurfaces.push_back(def);
+        if (s.material->data.passType == MaterialPass::Transparent){
+            ctx.TransparentSurfaces.push_back(def);
+        } else {
+            ctx.OpaqueSurfaces.push_back(def);
+        }
     }
 
     //recurse down

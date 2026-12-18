@@ -24,7 +24,7 @@ struct DeletionQueue{
     }
 };
 struct FrameData {
-    VkSemaphore swapchainSemaphore, renderSemaphore;
+    VkSemaphore swapchainSemaphore;
     VkFence renderFence;
 
     VkCommandPool commandPool;
@@ -105,6 +105,7 @@ struct RenderObject{
 };
 struct DrawContext{
     std::vector<RenderObject> OpaqueSurfaces;
+    std::vector<RenderObject> TransparentSurfaces;
 };
 
 class VknatorEngine{
@@ -142,7 +143,6 @@ private:
     void DrawBackground(VkCommandBuffer cmd);
     void InitPipelines();
 	void InitBackgroundPipelines();
-    void InitMeshPipeline();
     void InitImGui();
     void InitDefaultData();
     AllocatedBuffer CreateBuffer(std::size_t allocSize, VkBufferUsageFlags usage, VmaMemoryUsage memoryUsage);
@@ -167,6 +167,7 @@ private:
     VkExtent2D m_SwapChainExtent;
     std::vector<VkImage> m_SwapChainImages;
     std::vector<VkImageView> m_SwapChainImageViews;
+    std::vector<VkSemaphore> m_RenderSemaphores; // one per swapchain image
     VkQueue m_GraphicsQueue;
     uint8_t m_GraphicsQueueFamily;
     FrameData m_Frames[FRAME_OVERLAP];
@@ -181,8 +182,6 @@ private:
     VkPipeline m_GradientPipeline;
 	VkPipelineLayout m_GradientPipelineLayout;
 
-    VkPipeline m_MeshPipeline;
-    VkPipelineLayout m_MeshPipelineLayout;
 
     //immediate submit structures
     VkFence m_ImmFence;

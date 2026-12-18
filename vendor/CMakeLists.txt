@@ -28,6 +28,16 @@ target_compile_definitions(glm INTERFACE GLM_FORCE_DEPTH_ZERO_TO_ONE)
 target_include_directories(glm INTERFACE glm)
 # ------------------------------ FastGltf ----------------------
 add_subdirectory(fastgltf)
+# simdjson bundled with fastgltf triggers -Wtemplate-body errors on GCC 14+
+include(CheckCXXCompilerFlag)
+check_cxx_compiler_flag(-Wno-template-body HAS_WNO_TEMPLATE_BODY)
+if (HAS_WNO_TEMPLATE_BODY)
+    foreach(tgt fastgltf fastgltf_simdjson)
+        if (TARGET ${tgt})
+            target_compile_options(${tgt} PRIVATE -Wno-template-body)
+        endif()
+    endforeach()
+endif()
 # ------------------------------ STB Image ----------------------
 add_library(stb_image INTERFACE)
 target_include_directories(stb_image INTERFACE stb_image)
@@ -46,6 +56,9 @@ target_include_directories(stb_image INTERFACE stb_image)
 # target_include_directories(sdl2 INTERFACE ${SDL2_INCLUDE_DIRS})
 # target_link_libraries(sdl2 INTERFACE ${SDL2_LIBRARIES})
 
+# SDL 2.28 pipewire backend does not compile against newer pipewire headers (GCC 14+ incompatible-pointer-types)
+set(SDL_PIPEWIRE OFF CACHE BOOL "" FORCE)
+set(SDL_PIPEWIRE_SHARED OFF CACHE BOOL "" FORCE)
 add_subdirectory(SDL EXCLUDE_FROM_ALL)
 
 
