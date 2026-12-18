@@ -24,7 +24,6 @@
     const bool enableValidationLayers = true;
 #endif
 
-float z_axis = -5.f;
 bool VknatorEngine::Init(){
     LOG_INFO("Init engine...");
 
@@ -57,8 +56,14 @@ bool VknatorEngine::Init(){
 }
 
 
-void VknatorEngine::Run(){
+void VknatorEngine::Run(Application& app){
     LOG_INFO("Run engine...");
+
+    m_App = &app;
+    m_App->OnInit(*this);
+
+    using clock = std::chrono::steady_clock;
+    auto lastTime = clock::now();
 
     SDL_Event event;
     while (m_IsRunning){
@@ -75,7 +80,22 @@ void VknatorEngine::Run(){
                 }
             }
             ImGui_ImplSDL2_ProcessEvent(&event);
+
+            // don't forward presses that ImGui consumes (releases always pass, so nothing gets stuck)
+            const ImGuiIO& io = ImGui::GetIO();
+            bool capturedByUi =
+                ((event.type == SDL_MOUSEBUTTONDOWN || event.type == SDL_MOUSEWHEEL) && io.WantCaptureMouse) ||
+                ((event.type == SDL_KEYDOWN || event.type == SDL_TEXTINPUT) && io.WantCaptureKeyboard);
+            if (!capturedByUi){
+                m_App->OnEvent(event);
+            }
         }
+
+        auto now = clock::now();
+        // clamp so a long stall (window drag, breakpoint) doesn't cause a huge jump
+        float dt = std::min(std::chrono::duration<float>(now - lastTime).count(), 0.1f);
+        lastTime = now;
+
         if (m_IsMinimized){
             //throttle workload if window is minimized
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -84,34 +104,44 @@ void VknatorEngine::Run(){
         if (m_ResizeRequested){
             ResizeSwapchain();
         }
+
+        m_App->OnUpdate(dt);
+
         // imgui new frame
         ImGui_ImplVulkan_NewFrame();
         ImGui_ImplSDL2_NewFrame(m_Window);
         ImGui::NewFrame();
 
-        if (ImGui::Begin("background")) {
+        DrawEngineImGui();
+        m_App->OnImGui();
 
-			ComputeEffect& selected = m_BackgroundEffects[m_CurrentBackgroundEffect];
-
-			ImGui::Text("Selected effect: %s ", selected.name);
-
-			ImGui::SliderInt("Effect Index", &m_CurrentBackgroundEffect,0, m_BackgroundEffects.size() - 1);
-
-			ImGui::InputFloat4("data1",(float*)& selected.data.data1);
-			ImGui::InputFloat4("data2",(float*)& selected.data.data2);
-			ImGui::InputFloat4("data3",(float*)& selected.data.data3);
-			ImGui::InputFloat4("data4",(float*)& selected.data.data4);
-
-            ImGui::SliderFloat("Render scale", &m_RenderScale, 0.0f, 1.0f);
-            ImGui::SliderFloat("z_axis", &z_axis, -5.0f, 1.0f);
-
-			ImGui::End();
-		}
         //make imgui calculate internal draw structures
         ImGui::Render();
 
         Draw();
     }
+
+    vkDeviceWaitIdle(m_VkDevice);
+    m_App->OnShutdown();
+    m_App = nullptr;
+}
+
+void VknatorEngine::DrawEngineImGui(){
+    if (ImGui::Begin("Engine")) {
+        ComputeEffect& selected = m_BackgroundEffects[m_CurrentBackgroundEffect];
+
+        ImGui::Text("Selected effect: %s ", selected.name);
+        ImGui::SliderInt("Effect Index", &m_CurrentBackgroundEffect, 0, m_BackgroundEffects.size() - 1);
+
+        ImGui::InputFloat4("data1", (float*)&selected.data.data1);
+        ImGui::InputFloat4("data2", (float*)&selected.data.data2);
+        ImGui::InputFloat4("data3", (float*)&selected.data.data3);
+        ImGui::InputFloat4("data4", (float*)&selected.data.data4);
+
+        ImGui::SliderFloat("Render scale", &m_RenderScale, 0.1f, 1.0f);
+    }
+    // End() must be called even when Begin() returns false
+    ImGui::End();
 }
 
 void VknatorEngine::Draw(){
@@ -332,7 +362,7 @@ void VknatorEngine::Deinit(){
     //wait for GPU to stop
     vkDeviceWaitIdle(m_VkDevice);
 
-    for (auto& mesh : m_testMeshes){
+    for (auto& mesh : m_LoadedMeshes){
         DestroyBuffer(mesh->meshBuffers.indexBuffer);
         DestroyBuffer(mesh->meshBuffers.vertexBuffer);
     }
@@ -854,9 +884,22 @@ void VknatorEngine::InitDefaultData() {
 
     m_DefaultData = m_MetalRoughMaterial.WriteMaterial(m_VkDevice,MaterialPass::MainColor,materialResources, m_GlobalDescriptorAllocator);
 
-    m_testMeshes = loadGltfMeshes(this, "../assets/basicmesh.glb").value();
+    //some default lighting parameters, applications can change them via GetSceneData()
+    m_SceneData.ambientColor = glm::vec4(.1f);
+    m_SceneData.sunlightColor = glm::vec4(1.f);
+    m_SceneData.sunlightDirection = glm::vec4(0,1,0.5,1.f);
+}
 
-    for (auto& m : m_testMeshes){
+std::unordered_map<std::string, std::shared_ptr<MeshNode>> VknatorEngine::LoadMeshes(const std::filesystem::path& filePath){
+    std::unordered_map<std::string, std::shared_ptr<MeshNode>> nodes;
+
+    auto meshes = loadGltfMeshes(this, filePath);
+    if (!meshes.has_value()){
+        LOG_ERROR("Failed to load meshes from {}", filePath.string());
+        return nodes;
+    }
+
+    for (auto& m : *meshes){
         std::shared_ptr<MeshNode> newNode = std::make_shared<MeshNode>();
         newNode->mesh = m;
 
@@ -867,9 +910,11 @@ void VknatorEngine::InitDefaultData() {
             s.material = std::make_shared<GLTFMaterial>(m_DefaultData);
         }
 
-        m_LoadedNodes[m->name] = std::move(newNode);
+        m_LoadedMeshes.push_back(m);
+        nodes[m->name] = std::move(newNode);
         LOG_DEBUG("Loaded mesh: {}", m->name);
     }
+    return nodes;
 }
 
 void VknatorEngine::ImmediateSubmit(std::function<void(VkCommandBuffer &cmd)>&&function){
@@ -900,31 +945,19 @@ void VknatorEngine::UpdateScene(){
     m_MainDrawContext.OpaqueSurfaces.clear();
     m_MainDrawContext.TransparentSurfaces.clear();
 
-    // all meshes in basicmesh.glb sit at the origin (Cube and Sphere would enclose Suzanne),
-    // so only draw Suzanne there and place the cubes separately below
-    m_LoadedNodes["Suzanne"]->Draw(glm::mat4{1.f}, m_MainDrawContext);
+    if (m_App){
+        m_App->OnRender(m_MainDrawContext);
+    }
 
-	for (int x = -3; x < 3; x++) {
-
-		glm::mat4 scale = glm::scale(glm::vec3{0.2});
-		glm::mat4 translation =  glm::translate(glm::vec3{x, 1, 0});
-
-		m_LoadedNodes["Cube"]->Draw(translation * scale, m_MainDrawContext);
-	}
-
-	m_SceneData.view = glm::translate(glm::vec3{ 0,0,z_axis });
-	// camera projection
-	m_SceneData.proj = glm::perspective(glm::radians(70.f), (float)m_WindowExtent.width / (float)m_WindowExtent.height, 10000.f, 0.1f);
-
-	// invert the Y direction on projection matrix so that we are more similar
-	// to opengl and gltf axis
-	m_SceneData.proj[1][1] *= -1;
-	m_SceneData.viewproj = m_SceneData.proj * m_SceneData.view;
-
-	//some default lighting parameters
-	m_SceneData.ambientColor = glm::vec4(.1f);
-	m_SceneData.sunlightColor = glm::vec4(1.f);
-	m_SceneData.sunlightDirection = glm::vec4(0,1,0.5,1.f);
+    if (m_ActiveCamera){
+        float aspect = (float)m_SwapChainExtent.width / (float)m_SwapChainExtent.height;
+        m_SceneData.view = m_ActiveCamera->GetViewMatrix();
+        m_SceneData.proj = m_ActiveCamera->GetProjectionMatrix(aspect);
+    } else {
+        m_SceneData.view = glm::mat4(1.f);
+        m_SceneData.proj = glm::mat4(1.f);
+    }
+    m_SceneData.viewproj = m_SceneData.proj * m_SceneData.view;
 }
 AllocatedBuffer VknatorEngine::CreateBuffer(size_t allocSize, VkBufferUsageFlags usage, VmaMemoryUsage memoryUsage){
     //allocate the buffer

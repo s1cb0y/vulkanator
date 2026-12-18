@@ -6,6 +6,11 @@
 #include "vknator_descriptors.h"
 #include <vknator_pipelines.h>
 #include <vknator_loader.h>
+#include <vknator_camera.h>
+#include <vknator_application.h>
+#include <filesystem>
+#include <string>
+#include <unordered_map>
 
 constexpr unsigned int FRAME_OVERLAP = 2;
 
@@ -114,8 +119,8 @@ public:
     bool Init();
     // deinit engine resource
     void Deinit();
-    //run main loop
-    void Run();
+    //run main loop, driving the given application
+    void Run(Application& app);
     // Draw
     void Draw();
     // ImmediateSubmit
@@ -126,6 +131,15 @@ public:
     void DrawGeometry(VkCommandBuffer cmd);
 
     GPUMeshBuffers UploadMesh(std::span<uint32_t> indices, std::span<Vertex> vertices);
+
+    // load all meshes of a glTF file as nodes (keyed by mesh name) using the default material.
+    // the GPU buffers are owned by the engine and freed in Deinit()
+    std::unordered_map<std::string, std::shared_ptr<MeshNode>> LoadMeshes(const std::filesystem::path& filePath);
+
+    // camera used to build view/projection each frame; nullptr -> identity view
+    void SetActiveCamera(Camera* camera) { m_ActiveCamera = camera; }
+    // lighting parameters etc.; view/proj/viewproj are overwritten every frame
+    GPUSceneData& GetSceneData() { return m_SceneData; }
 public:
     VkDevice m_VkDevice;
     VkDescriptorSetLayout m_GPUSceneDataDescriptorSetLayout;
@@ -153,6 +167,7 @@ private:
     AllocatedImage CreateImage(void* data, VkExtent3D size, VkFormat format, VkImageUsageFlags usage, bool mipmapped = false);
     void DestroyImage(const AllocatedImage& img);
     void UpdateScene();
+    void DrawEngineImGui();
 
 private:
     SDL_Window* m_Window {nullptr};
@@ -209,7 +224,8 @@ private:
     VkDescriptorSetLayout m_SingleImageDescriptorLayout;
 
     DrawContext m_MainDrawContext;
-    std::unordered_map<std::string, std::shared_ptr<Node>> m_LoadedNodes;
+    Application* m_App {nullptr};
+    Camera* m_ActiveCamera {nullptr};
 
     bool m_ResizeRequested {false};
 
@@ -217,6 +233,6 @@ private:
     bool m_IsRunning {true};
     bool m_IsMinimized {false};
     int m_FrameNumber {0};
-    std::vector<std::shared_ptr<MeshAsset>> m_testMeshes;
+    std::vector<std::shared_ptr<MeshAsset>> m_LoadedMeshes;
     float m_RenderScale{1.f};
 };
